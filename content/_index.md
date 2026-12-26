@@ -2,7 +2,7 @@
 title: fn
 ---
 
-**`fn` adapts a [gloo-foo](https://github.com/gloo-foo/framework) command — one, or several composed — into an ordinary Go data function.** A gloo command is a `Command[[]byte, []byte]`, a transform over a stream of input lines; ideal for wiring pipelines and Unix executables, but awkward to call from ordinary code where you hold a buffer or a reader and want one back. `fn` closes that gap: it wraps any command in an immutable `Pipeline` whose method values are plain, directly-callable functions over standard data types.
+**`fn` uses a [gloo](https://github.com/gloo-foo/framework) command as an ordinary Go function.** A gloo command works on a stream of lines. Ordinary code has a text or a reader, and wants the same back.
 
 - **Source:** [gloo-foo/fn](https://github.com/gloo-foo/fn)
 - **API reference:** [pkg.go.dev/github.com/gloo-foo/fn](https://pkg.go.dev/github.com/gloo-foo/fn)
@@ -19,24 +19,18 @@ import "github.com/gloo-foo/fn"
 
 ## Usage
 
-Wrap a single command with `fn.Of`, or compose several left-to-right with `fn.Chain`, then call the resulting `Pipeline` like an ordinary function. Each stage feeds its output stream to the next.
+`fn.Of` makes a `Pipeline` of commands, from left to right. The methods of the pipeline are functions of standard types.
 
 ```go
-pipeline := fn.Chain(upper(), keepNonEmpty()) // fn.Pipeline
-run := pipeline.String                         // func(string) (string, error)
+pipeline := fn.Of(upper(), keepNonEmpty()) // fn.Pipeline
+run := pipeline.String                     // func(string) (string, error)
 
-out, err := run("hello\n\nworld")              // call it like any function
-// out == "HELLO\nWORLD\n"
+out, err := run("hello\n\nworld") // "HELLO\nWORLD\n"
 ```
 
-The commands themselves are ordinary `Command[[]byte, []byte]` values — a real program passes a `cmd-*` command (`Cat`, `Grep`, `Sort`, …) or one built from the framework's `patterns`:
+A command is a `gloo.Command[[]byte, []byte]`. Use a `cmd-*` command, such as `Cat`, `Grep` or `Sort`, or make one from the `patterns` of the framework:
 
 ```go
-import (
-    gloo "github.com/gloo-foo/framework"
-    "github.com/gloo-foo/framework/patterns"
-)
-
 func upper() gloo.Command[[]byte, []byte] {
     return patterns.Map(func(line []byte) ([]byte, error) {
         return bytes.ToUpper(line), nil
@@ -44,33 +38,28 @@ func upper() gloo.Command[[]byte, []byte] {
 }
 ```
 
-### Data shapes
+### Methods
 
-Every `Pipeline` exposes the same command in four shapes, all from one immutable value:
+| Method | Input | Output |
+|---|---|---|
+| `Bytes` | `[]byte` | the whole output |
+| `String` | `string` | the whole output |
+| `Lines` | `[]byte` | the lines, without their newlines |
+| `Reader` | `io.Reader` | an `io.ReadCloser`, for input without an end |
 
-- **`Bytes(input []byte) ([]byte, error)`** — reads the whole input, returns the whole output.
-- **`String(input string) (string, error)`** — the same over string data.
-- **`Lines(input []byte) ([]string, error)`** — the output lines without terminators.
-- **`Reader(input io.Reader) io.ReadCloser`** — a lazy reader that pulls output only as it is read, so unbounded input (`yes | head`) never buffers.
-
-Each buffered form has a `…Context` variant (`BytesContext`, `StringContext`, `LinesContext`, `ReaderContext`) that takes an explicit `context.Context`; the plain forms use `context.Background`. Cancelling the context stops the pipeline.
+Each method has a second form that takes a context: `BytesContext`, `StringContext`, `LinesContext` and `ReaderContext`. If the context ends, the pipeline stops.
 
 ```go
-// Buffered: whole input, whole output.
-out, _ := fn.Of(upper()).Bytes([]byte("abc")) // "ABC\n"
-
-// Streaming: output pulled lazily as the reader is consumed.
 r := fn.Of(upper()).Reader(strings.NewReader("one\ntwo"))
 defer r.Close()
-data, _ := io.ReadAll(r)                       // "ONE\nTWO\n"
+data, err := io.ReadAll(r) // "ONE\nTWO\n"
 ```
 
-Append a stage to an existing pipeline with `Pipeline.To`, which returns a new pipeline and leaves the receiver unchanged. `fn.Chain()` with no arguments is the identity pipeline — input passes through unchanged.
+## Rules
 
-## Design
-
-Output framing matches a shell filter: each result line is written followed by `\n`, so `fn.Of(cat).String("abc")` yields `"abc\n"`, identical to `printf 'abc' | cat`. Only `Lines` returns the lines without terminators.
-
-A `Pipeline` is an immutable value with value-receiver methods: safe to copy, reuse across calls, and share across goroutines. Each call runs the command over its own fresh input, so one `Pipeline` serves many invocations.
-
-Streaming laziness comes from an `io.Pipe`: `Reader` runs the command in a goroutine that pumps its output through the pipe, and because `io.Pipe` is synchronous the command only advances as the reader consumes it — the source of both the laziness and the backpressure. The caller MUST either read to `io.EOF` or `Close` the returned reader; doing neither leaves the producing goroutine blocked forever.
+- Each line of the output ends with a newline, as in a shell: `fn.Of(cat).String("abc")` returns `"abc\n"`.
+- If a command fails, `Bytes`, `String` and `Lines` return only the error.
+- A `Pipeline` is an immutable value. Goroutines can share it.
+- The commands behind a `Reader` run only as far as you read.
+- You MUST read a `Reader` to the end or close it. Without one of the two, its commands wait and do not end.
+- `Close` ends the commands, also if they have no output yet.
